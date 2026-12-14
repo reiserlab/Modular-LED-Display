@@ -152,7 +152,7 @@ The controller must support **G4 display Modes 2, 3, 4, and 5:**
 - **Mode 3 (host-commanded position)**
   - Host gives frame index via `set-frame-position`; controller loads → slices → sends.
 - **Mode 4 (Closed Loop Velocity)**
-  - Controller samples **AIN0** (Teensy D14, BNC J28 "Analog In 1 (±10V)", ±10 V via the OPA2277 two-stage front end → 0–3.3 V at the ADC; 12-bit, 16× hardware averaging) at **500 Hz**, smooths it with an EWMA (0.6 × previous + 0.4 × new — the G3 controller's filter), converts to volts (the per-board calibration record when one exists, else the nominal ±10 V scale — see `0xA6`/`0xA7`), applies the channel's **deadband** (|V| below it → 0 fps), and computes `fps = V × 100 × gain / 10`. `gain` is the signed 16-bit field (int16 LE) from `trial-params` encoded as **10× the gain — the G3 convention**: `gain = 10` is unity = **100 fps per volt** (the G3 Xmega controller's `HzFromAdc()` mapped 1 V → 100 Hz), the everyday G3 gains 0.2–0.5 (`gain` 2–5) are 20–50 fps/V, and `gain = -20` is −2.0× = −200 fps/V (reversed coupling). Integrates fps over time to advance the frame index, then loads → slices → sends. AIN1 (D15, J29 "Analog In 2") is not used by Mode 4 — available to the experimenter and read by `0xA4`.
+  - Controller samples **AIN0** (Teensy D14, BNC J28 "Analog In 1 (±10V)", ±10 V via the OPA2277 two-stage front end → 0–3.3 V at the ADC; 12-bit, 16× hardware averaging) at **500 Hz**, smooths it with an EWMA (0.6 × previous + 0.4 × new — the G3 controller's filter), converts to volts (the per-board calibration record when one exists, else the nominal ±10 V scale — see `0xA6`/`0xA7`), applies the channel's **deadband** (|V| below it → 0 fps), and computes `fps = V × gain / 10`. `gain` is the signed 16-bit field (int16 LE) from `trial-params`, in **tenths of fps per volt**: `gain = 10` is 1 fps/V, `200` is 20 fps/V, `1000` is 100 fps/V, and a negative gain reverses the coupling. The loop input `V` is Analog In 1, or Analog In 1 minus Analog In 2 when `trial-params` byte 12 is 1 (`0xC2` feature bit 4). Integrates fps over time to advance the frame index, then loads → slices → sends. AIN1 (D15, J29 "Analog In 2") is used by Mode 4 only when the loop input is the difference; otherwise it is available to the experimenter. Both inputs are read by `0xA4`.
 - **Mode 5 (Streaming)**
   - Host sends raw arena frames; controller slices → packs → sends immediately.
 
@@ -221,8 +221,8 @@ surface today is capability detection via `get-controller-info` (`0xC2`) bits `v
 | `0x32` | stream-frame | `0x32, len_lo, len_hi, …` | v1 | Mode 5; 3-byte stream header (see below). |
 | `0x33` | get-frames-sent | `0x01, 0x33` | v1 (G6-new) | Returns frames pushed to panels since boot or last `reset-frames-sent` as uint32 LE. |
 | `0x34` | reset-frames-sent | `0x01, 0x34` | v1 (G6-new) | Zeroes the frames-sent counter. |
-| `0x3A` | display-psram-index | `0x03, 0x3A, idx_lo, idx_hi` | v2 (G6-new) | Show one panel-resident PSRAM frame at uint16 LE index (LAB-41/42; uses the V2 panel-protocol display path). |
-| `0x3B` | psram-play | `0x07, 0x3B, start(2), count(2), fps(2)` | v2 (G6-new) | Auto-advance panel-resident PSRAM frames `[start, start+count)` at `fps` Hz (all uint16 LE). `count = 1` ⇒ static single index. |
+| `0x3A` | display-psram-index | `0x04, 0x3A, idx_lo, idx_hi, duty` | v2 (G6-new) | Test command: show one panel-resident PSRAM frame at uint16 LE index with the given duty (required byte). Gate on `0xC2` feature bit 5. |
+| `0x3B` | (removed) | — | — | Was psram-play. Removed in Arena-Firmware pull 80 (2026-12): the host steps frames by repeating `0x3A`. Firmware answers it as an unknown command. Do not reuse the opcode. |
 | `0x70` | set-frame-position | `0x03, 0x70, lo, hi` | v1 | Mode 3: host-commanded frame index (uint16). G4-compatible (`setPositionX`). |
 | `0x71` | set-position-y | — | reserved | **Reserved for a future G6 version** — second position axis (= G4 `setPositionY`). Not implemented; held to keep the G4-compatible X/Y position block intact. |
 | `0x72` | get-frame-position | `0x01, 0x72` | v1 (G6-new) | Returns the live playback position (get-position-x): `cur_frame_index` (uint16 LE) + `frame_count` (uint16 LE). Reflects auto-advance in Modes 2/4 and host-set position in Mode 3; `0, 0` when no pattern is open. |
@@ -236,6 +236,8 @@ surface today is capability detection via `get-controller-info` (`0xC2`) bits `v
 | `0x88` | get-pattern-info | `0x03, 0x88, idx_lo, idx_hi` | v2 (G6-new) | Returns cheap header metadata for the pattern at 1-based uint16 `idx` — frame count, `gs_val`, geometry, Arena/Observer IDs, file size, and the frame-0/panel-0 `duty_cycle` byte — without the `0x84` bulk download (which stalls on large patterns, see #16). Response payload: 12-byte little-endian struct. Safe to call while a pattern is playing. |
 | `0x8A` | get-sd-archive | `0x01, 0x8A` | v2 (G6-new) | Streams the full SD card content (MANIFEST.bin, MANIFEST.txt, all `/patterns/*.pat`) as a ZIP archive (store mode, no compression). Response payload: uint64 LE total byte count followed by raw ZIP data. Only accepted in ALL_OFF state; returns `CE_DISPLAY_ACTIVE` (10) if the display is running. CRC-32 values are computed on-the-fly; data descriptors (PK\x07\x08) carry the final CRC and sizes after each file. |
 | `0x8F` | purge-memory | `0x01, 0x8F` | v2 (G6-new) | Formats the SD card, wiping everything: `/patterns`, `/firmware/panel.bin`, and both manifests. Only accepted in `ALL_OFF` state; returns `CE_DISPLAY_ACTIVE` (10) if the display is running. Rewrites a fresh empty manifest afterward; `/patterns` and `/firmware` are recreated lazily by the next `0x85`/`0x83`/`0xE0` write, not by this command. |
+| `0x90` | set-analog-in-config | `0x04, 0x90, active_mask, log_hz_lo, log_hz_hi` | v1 (G6-new, Arena-Firmware pull 79) | Start or stop the background 1 kHz analog-in sampler and its logging into the telemetry ring. Replies with the 21-byte config/counter record. Gate on `0xC2` feature bit 2. |
+| `0x91` | get-analog-in-config | `0x01, 0x91` | v1 (G6-new, Arena-Firmware pull 79) | Read the same 21-byte record: active channels, rates, flags, sample and loss counters. |
 | `0xA0` | set-ao-voltage | `0x03, 0xA0, mv_lo, mv_hi` | v1 (G6-new) | Set analog output (BNC J27, MCP4725 DAC) to 0–5000 mV. `mv = 0` drives DAC code 0 (0 V). Firmware converts: `dacCode = mv × 4095 / 5000`. Refused (error) while AO mode (`0xA3`) is `frame_number`. |
 | `0xA1` | get-ao-voltage | `0x01, 0xA1` | v1 (G6-new) | Returns the hardware DAC readback as uint16 LE mV (I²C read of MCP4725 register). |
 | `0xA2` | set-ao-lut | `[len, 0xA2, mode, step_hz_lo, step_hz_hi, count_lo, count_hi, mv...]` | v1 (G6-new) | Upload an AO lookup table and start playback. `mode` 0 = frame-locked (DAC tracks `LUT[cur_frame_index % count]`); `mode` 1 = time-based (DAC steps at `step_hz` Hz, independent of frames). Max 124 entries per standard 1-byte-length frame. End-of-table wraps (modulo). Stopped by `set-ao-voltage (0xA0)`. Refused (error) while AO mode (`0xA3`) is `frame_number`. |
@@ -267,6 +269,13 @@ surface today is capability detection via `get-controller-info` (`0xC2`) bits `v
 | `0xCC` | get-crashreport | `0x01, 0xCC` | v1 (G6-new, Arena-Firmware #56) | Raw 128 B of the PJRC CrashReport OCRAM region (`arm_fault_info_struct` + breadcrumbs); never cleared by the read. Gate on `0xCB` flags bit 3. |
 | `0xCD` | get-sd-info | `0x01, 0xCD` | v1 (G6-new, Arena-Firmware #56) | SD card identity + volume geometry, 30 bytes (`card_type`, `fat_type`, sectors, bytes/cluster, CID…, `sd_diag`). Gate on `0xCB` flags bit 5. |
 | `0xCE` | set-sd-diag | `0x02, 0xCE, flags` | v1 (G6-new, Arena-Firmware #56) | Bench A/B switches for the SD fast path (bit0 legacy seek, bit1 no same-index skip); echoes the flags; readback in `0xCD` byte 29. Gate on `0xCB` flags bit 6. |
+| `0xD0` | panel-inventory-scan | `0x02, 0xD0, action` | v1 (G6-new) | Rescan panel presence (action 0) or presence plus firmware fingerprints (action 1); replies with inventory page 0. Display must be stopped. Gate on `0xC2` feature bit 0. |
+| `0xD1` | get-panel-inventory | `0x01, 0xD1` or `0x02, 0xD1, first` | v1 (G6-new) | Read the stored per-panel presence and firmware fingerprint, 32 panels per page. No panel traffic. |
+| `0xD2` | get-active-rows | `0x01, 0xD2` | v1 (G6-new) | `{active rows, rows of the build, cols, source}`. Gate on `0xCB` `ver` ≥ 2. |
+| `0xD3` | set-active-rows | `0x02, 0xD3, rows` | v1 (G6-new) | Store how many panel rows are populated (EEPROM); `0` erases the setting. Display must be stopped. |
+| `0xD4` | get-panel-reply-stats | `0x01, 0xD4` or `0x02, 0xD4, panel` | v1 (G6-new, Arena-Firmware pull 77) | Counters of the per-frame panel reply check, arena summary or one panel. Gate on `0xC2` feature bit 3. |
+| `0xD5` | set-panel-reply-check | `0x02, 0xD5, flags` | v1 (G6-new, Arena-Firmware pull 77) | bit0 check on, bit1 clear the counters; replies with the summary. |
+| `0xD6` | get-panel-diag | `0x02, 0xD6, panel` | v1 (G6-new, Arena-Firmware pull 81) | Ask one panel for its diagnostics record (temperature, counters). Display must be stopped. Gate on `0xC2` feature bit 6. |
 | `0xE0` | set-firmware-file | `0xE0, len_b0…len_b7, file_data…` | v2 (G6-new) | Uploads the firmware image to `/firmware/panel.bin`, overwriting the previous one (only one firmware is held at a time). Opcode-first framing; 8-byte (uint64 LE) length prefix. Companion to `g6-program-panel (0xC8)`. |
 | `0xE3` | get-firmware-info | `0x01, 0xE3` | v2 (G6-new) | Returns the 32-byte footer of `/firmware/panel.bin` (`magic`, `version`, `image_crc32`, `image_size`) — firmware metadata without the image bytes. |
 | `0xFF` | all-on | `0x01, 0xff` | v1 | Arena bring-up; canonical for diagnostics. |
@@ -382,7 +391,7 @@ Recognized only to produce an explicit rejection. Grayscale mode is inferred fro
 
 Selects the display mode (2/3/4), opens the named SD pattern, and arms the refresh timer.
 
-**Command:** `[len, 0x08, mode, pat_id_lo, pat_id_hi, rate_lo, rate_hi, init_lo, init_hi, gain_lo, gain_hi, dur_lo, dur_hi[, duty]]`
+**Command:** `[len, 0x08, mode, pat_id_lo, pat_id_hi, rate_lo, rate_hi, init_lo, init_hi, gain_lo, gain_hi, dur_lo, dur_hi[, duty[, loop_input]]]`
 
 Payload bytes after the command byte:
 
@@ -392,11 +401,12 @@ Payload bytes after the command byte:
 | 1–2 | `pattern_id` | uint16 LE | 1-based SD pattern index |
 | 3–4 | `frame_rate` | int16 LE | Hz — frame-advance rate for Mode 2. Negative values play in reverse. Sign is ignored in Modes 3 and 4. |
 | 5–6 | `init_pos` | uint16 LE | Initial frame index (0-based) |
-| 7–8 | `gain` | int16 LE | Mode 4 coupling, **10× the gain (G3 convention)**: `fps = V × 100 × gain / 10`, so `10` = unity = 100 fps per volt, `2`–`5` = the everyday 20–50 fps/V, `−20` = −200 fps/V (reversed). Ignored in Modes 2/3. |
+| 7–8 | `gain` | int16 LE | Mode 4 coupling in **tenths of fps per volt**: `fps = V × gain / 10`, so `10` = 1 fps/V, `200` = 20 fps/V, `1000` = 100 fps/V; a negative gain reverses the direction. Ignored in Modes 2/3. This is what the firmware has always done. An earlier version of this page described the G3 convention (`10` = 100 fps/V) as a proposal; it was not adopted (decided 2026-12-13, Arena-Firmware pull 46). |
 | 9–10 | `duration` | uint16 LE | Controller-run trial length, in 10 ms ticks. `0` = no auto-stop; the controller reverts to ALL_OFF on its own when the duration elapses. |
 | 11 | `duty` | uint8 | **Optional.** `0` = every frame uses its stored `duty_cycle` (identical to omitting the byte); `1–255` = display every frame of **this trial** at this duty (#33). |
+| 12 | `loop_input` | uint8 | **Optional**, Mode 4 only, and only after a `duty` byte (send `duty` = 0 for the stored duty). `0` or absent = Analog In 1, `fps = V1 × gain / 10`; `1` = Analog In 1 minus Analog In 2, `fps = (V1 − V2) × gain / 10`, each input converted with its own calibration first. Gate on `0xC2` feature bit 4 (`mode4_input`). |
 
-Frame length is `0x0C` (12 = cmd + 11 param bytes), or `0x0D` (13) when a per-trial duty is appended. The first 11 param bytes are required; shorter frames are rejected.
+Frame length is `0x0C` (12 = cmd + 11 param bytes), `0x0D` (13) when a per-trial duty is appended, or `0x0E` (14) with duty and loop input. The first 11 param bytes are required; shorter frames are rejected.
 
 **Per-trial duty** (issue #33, Arena-Firmware PR #39): the override is applied at
 transmit time — the controller rewrites the trailing `duty_cycle` byte of every
@@ -525,25 +535,25 @@ Zeroes the frames-sent counter.
 
 #### 0x3A display-psram-index
 
-Shows a single panel-resident PSRAM frame: the controller synthesises one V2 "display PSRAM index" block per panel (all the same index → whole arena shows frame `idx`) and the refresh timer retransmits it. Drives the V2 panel-protocol display path (LAB-41/42); requires the panels to hold their frames locally.
+**Test command.** Shows one frame that the panels hold in their own PSRAM. It addresses the stored frames by a flat index and knows nothing about patterns; the host steps through frames by sending the command again. A command set for experiments comes with the panel storage work. Gate on `0xC2` feature bit 5 (`psram_duty`).
 
-**Command:** `[0x03, 0x3A, idx_lo, idx_hi]` — `idx` uint16 LE.
+**Command:** `[0x04, 0x3A, idx_lo, idx_hi, duty]` — `idx` uint16 LE, `duty` uint8 0–255, sent to the panels as given. The duty byte is **required** (Arena-Firmware pull 80, issue #40); a command of any other length is refused.
+
+The controller asks every panel for stored frame `idx` at `duty`, at the refresh rate and in the current panel display mode (triggered and gated modes show it only on their trigger or gate). On the wire it sends one 5-byte block per panel: V2 header `02`/`82`, panel opcode `0x60`–`0x63` (low two bits = the panel display mode), index uint16 LE, duty. The index-only panel opcodes `0x50`–`0x53` are no longer sent.
+
+The controller does not know how many frames the panels hold or what they stored, and does not check the index: status 0 means the request is being sent, not that a frame is shown.
 
 **Response (success):** `[0x02, 0x00, 0x3A]`
 
-**Response (error):** `[len, 0x01, 0x3A, ASCII_msg]` — payload too short.
+**Response (error):** `[len, 0x01, 0x3A, ASCII_msg]` — wrong payload length.
+
+Firmware before pull 80 (feature bit 5 clear) took `[0x03, 0x3A, idx_lo, idx_hi]`. It also accepts the new command with the duty byte, ignores the duty and answers status 0, so a host must check the feature bit to know whether the duty is applied.
 
 ---
 
-#### 0x3B psram-play
+#### 0x3B psram-play (removed)
 
-Auto-advances panel-resident PSRAM frames over the range `[start, start+count)` at `fps` Hz, reusing the open-loop frame clock. `count = 1` shows a single static index (equivalent to `display-psram-index`). End of range wraps back to `start`.
-
-**Command:** `[0x07, 0x3B, start_lo, start_hi, count_lo, count_hi, fps_lo, fps_hi]` — all uint16 LE.
-
-**Response (success):** `[0x02, 0x00, 0x3B]`
-
-**Response (error):** `[len, 0x01, 0x3B, ASCII_msg]` — payload too short.
+Removed in Arena-Firmware pull 80 (2026-12). It auto-advanced PSRAM frames over a range; the host now steps frames by repeating `0x3A`. Current firmware treats `0x3B` as an unknown command. The opcode is not to be reused.
 
 ---
 
@@ -742,6 +752,47 @@ A full-card format is much slower than the old per-file delete it replaced — u
 **Response (success):** `[0x02, 0x00, 0x8F]`
 
 **Response (error):** `[len, err, 0x8F, "Purge-memory failed"]`
+
+---
+
+#### 0x90 set-analog-in-config
+
+Starts or stops the background analog-in sampler (Arena-Firmware pull 79). While it runs, a timer converts Analog In 1 and Analog In 2 in turn at **1 kHz per channel** (channel 2 is converted 0.5 ms after channel 1), `get-analog-in (0xA4)` and Mode 4 read the sampled values, and the selected channels can be logged into the telemetry ring. The setting is not stored: the host sends it after connecting. Gate on `0xC2` feature bit 2 (`ai_sampler`).
+
+**Command:** `[0x04, 0x90, active_mask, log_hz_lo, log_hz_hi]`
+
+- `active_mask` (uint8): bit 0 = Analog In 1, bit 1 = Analog In 2. `0` stops sampling.
+- `log_hz` (uint16 LE): `0` (no logging), `10`, `50`, `100`, `250` or `500`. Logging needs an active channel.
+
+**Response (success):** `[0x17, 0x00, 0x90, record[21]]` — the record below, after the change.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | uint8 | `version` = 1 |
+| 1 | uint8 | `active_mask` |
+| 2 | uint16 | sample rate in Hz (1000) |
+| 4 | uint16 | log rate in Hz |
+| 6 | uint8 | `flags`: bit 0 sampling, bit 1 log samples are being recorded (telemetry events are on) |
+| 7 | uint32 | sample pairs taken since sampling last started |
+| 11 | uint32 | `missed`: a conversion was not finished at the next tick, so the pair was dropped (expect 0) |
+| 15 | uint32 | log samples lost because the main loop did not collect them in time (expect 0) |
+| 19 | uint16 | longest sampler interrupt in microseconds |
+
+A stop keeps the counters and still delivers the log samples already taken; the next start clears both.
+
+**Response (error):** `[len, 0x01, 0x90, ASCII_msg]` — bad mask, a log rate not in the list, logging without an active channel, or a closed-loop trial is running (stop it first).
+
+**Logged samples.** One telemetry STATE record (kind 18, `ain_sample`) per active channel per log interval, read with `get-telemetry-block (0xA9)`: `t_us` = start of the interval; `code` bits 1:0 = channel (1 or 2), bit 7 = the board calibration was applied, bit 6 = a conversion in the interval was at an end of the ADC range; `arg` = mean of the interval, int16 mV. Two channels at 500 Hz write 14 kB per second and fill the 64 KiB ring in under 5 s if the host does not drain it. Nothing is recorded while telemetry events are off (`0xA8`).
+
+---
+
+#### 0x91 get-analog-in-config
+
+Reads the sampler state and counters without changing them.
+
+**Command:** `[0x01, 0x91]`
+
+**Response:** `[0x17, 0x00, 0x91, record[21]]` — the record of `0x90`.
 
 ---
 
@@ -982,15 +1033,30 @@ Returns the controller version byte, capability bitmap, and physical-setup ident
 
 **Command:** `[0x01, 0xC2]`
 
-**Response:** `[0x0A, 0x00, 0xC2, version, capability, mac0, mac1, mac2, mac3, mac4, mac5]`
+**Response:** `[len, 0x00, 0xC2, version, capability, mac0, mac1, mac2, mac3, mac4, mac5, feature_bytes, features[feature_bytes]]` — `len` = `0x0A` from firmware without the feature bitmap, `0x0F` with the current 4 feature bytes.
 
 | Payload byte | Field | Description |
 |---|---|---|
 | 0 | `version` | Controller capability generation |
 | 1 | `capability` | Bitmap — see below |
 | 2–7 | `mac[6]` | Ethernet MAC, raw bytes (Teensy 4.1 burned-in unique ID via QNEthernet — sourced fresh on every call, valid even when the Ethernet link is down) |
+| 8 | `feature_bytes` | Number of feature bitmap bytes that follow (currently 4). Present only when the payload is long enough. |
+| 9… | `features[]` | Feature bitmap, little-endian: bit `k` of the bitmap is bit `k mod 8` of byte `k div 8`. See below. |
 
 `mac[6]` is a tolerant, additive extension: a host that predates it reads only bytes 0–1 and is unaffected by the longer payload.
+
+**Feature bitmap.** The capability byte is full, so new command families are advertised here only. It is the same kind of tolerant extension as the MAC: a host that predates it ignores the extra bytes, and a host that knows it must treat a missing bitmap (payload shorter than 9 bytes) as all bits clear. Bits are never reused.
+
+| Bit | Name | Commands or behavior it gates |
+|---|---|---|
+| 0 | `panel_inventory` | `0xD0` panel-inventory-scan, `0xD1` get-panel-inventory |
+| 1 | `qwiic_i2c` | `0xB0` get-i2c-scan, `0xB1` i2c-transfer; set only on builds for boards with the jack |
+| 2 | `ai_sampler` | `0x90` set-analog-in-config, `0x91` get-analog-in-config, telemetry kind 18 |
+| 3 | `panel_reply_check` | `0xD4` get-panel-reply-stats, `0xD5` set-panel-reply-check |
+| 4 | `mode4_input` | `0x08` trial-params byte 12 (`loop_input`) |
+| 5 | `psram_duty` | `0x3A` takes the required duty byte |
+| 6 | `panel_diag` | `0xD6` get-panel-diag |
+| 7–31 | free | transmit as 0 |
 
 **Capability bitmap (bit 0 = LSB):**
 
@@ -1078,6 +1144,143 @@ Reads the panel's **running** application flash CRC and compares it to the `/fir
 **Response (success / MATCH):** `[len, 0x00, 0xC9, ASCII_msg]` — `panel N running-app CRC=0x… expected=0x… -> MATCH (this firmware is installed)`.
 
 **Response (mismatch / error):** `[len, err, 0xC9, ASCII_msg]` — CRC mismatch (a different image is running), or `ISP_ENTER: no valid reply` (panel not running ISP firmware / wiring).
+
+---
+
+#### 0xD0 panel-inventory-scan
+
+Rescans which panel positions answer and, optionally, which firmware each panel runs. Gate on `0xC2` feature bit 0 (`panel_inventory`). The controller also runs both steps once at boot.
+
+**Command:** `[0x02, 0xD0, action]`
+
+- `action` 0: rescan presence, then reply. The scan is synchronous and takes about 23 ms per panel position (about 0.7 s for 30 positions). Panels still present keep their fingerprint; a panel that went absent loses it.
+- `action` 1: rescan presence, discard all fingerprints and restart the fingerprint sweep, then reply at once. The sweep runs in the background, one panel per main-loop pass, only while the display is stopped; poll `0xD1` until flag bit 2 clears. For each panel the controller asks for a CRC-32 over the panel's running firmware and compares it with `/firmware/panel.bin` on the SD card when that file exists.
+
+**Response (success):** `[len, 0x00, 0xD0, page…]` — inventory page 0, as for `0xD1`.
+
+**Response (error):** status `10` (`CE_DISPLAY_ACTIVE`) while the display runs; status `1` for a bad action or an SD transfer in progress.
+
+---
+
+#### 0xD1 get-panel-inventory
+
+Reads the stored inventory. No panel traffic; always allowed.
+
+**Command:** `[0x01, 0xD1]` or `[0x02, 0xD1, first]` — `first` = 0-based index of the page's first panel (default 0). Entry `k` of a page is panel number `first + k + 1`, the 1-based numbering of `0xC8`/`0xC9` and the panel map.
+
+**Response:** `[len, 0x00, 0xD1, page…]`, all multi-byte fields little-endian:
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | uint8 | `version` | 1 |
+| 1 | uint8 | `panel_count` | panels of the active rows |
+| 2 | uint8 | `flags` | bit 0 a presence scan has completed; bit 1 the last fingerprint sweep completed; bit 2 a sweep is running, or paused while the display runs; bit 3 the sweep compared against `/firmware/panel.bin`; bit 4 no reference image, fingerprints cover a fixed prefix of the firmware |
+| 3 | uint8 | `first` | echo of the requested page start |
+| 4 | uint8 | `n` | entries in this page (at most 32; 0 past the end) |
+| 5 | uint32 | `ref_crc32` | CRC of `/firmware/panel.bin` (0 if none) |
+| 9 | uint32 | `fp_len` | firmware bytes each fingerprint covers |
+| 13 | uint32 | `age_ms` | ms since the presence scan finished |
+| 17 | uint8 | `scan_id` | changes on every presence scan and when a change of the active rows voids the inventory; wraps. Pages of one read must agree, otherwise read again. |
+| 18… | `n` × 5 bytes | entries | `{status uint8, crc32 uint32}` per panel; `crc32` is 0 unless fingerprinted |
+
+Panel `status`: 0 not scanned, 1 absent (no reply), 2 present and not fingerprinted, 3 firmware matches the reference image, 4 firmware differs from it, 5 fingerprinted with no reference to compare against, 6 answered the presence check but not the fingerprint request (for example firmware without in-system programming).
+
+A page is at most 178 bytes; 40- and 48-panel builds read two pages (`first` = 0, then 32).
+
+---
+
+#### 0xD2 get-active-rows
+
+One build serves an arena that is populated with fewer panel rows than the board has positions for (for example 3 of 4 rows). The row count is a stored setting, not a build variant. Gate `0xD2`/`0xD3` on `get-firmware-version (0xCB)` `ver` ≥ 2; do not probe with `0xD2`, older firmware answers an unknown command with the error display.
+
+**Command:** `[0x01, 0xD2]`
+
+**Response:** `[0x06, 0x00, 0xD2, active_rows, build_rows, cols, source]` — `source`: 0 = no setting stored (all rows of the build), 1 = the value comes from the EEPROM, 2 = a record was found but is damaged (all rows of the build).
+
+---
+
+#### 0xD3 set-active-rows
+
+**Command:** `[0x02, 0xD3, rows]` — `rows` = 1 to the row count of the build; `0` erases the setting.
+
+**Response (success):** `[0x06, 0x00, 0xD3, active_rows, build_rows, cols, source]` — after the change.
+
+**Response (error):** status `10` (`CE_DISPLAY_ACTIVE`) while the display runs, or an error while an SD transfer is in flight. Send `stop-display (0x30)` first.
+
+The setting lives in the controller's EEPROM: it survives power cycles and firmware uploads and stays with the controller, not the SD card. Everything follows it: a frame carries `active_rows × cols` panel blocks (the first rows of the full frame, row-major), a streamed frame (`0x32`) must have exactly that size, an SD pattern must declare exactly that geometry or it is refused (`CE_ARENA_MISMATCH` = 8), and `0xCB` reports the active rows. Rows above the setting are never addressed.
+
+---
+
+#### 0xD4 get-panel-reply-stats
+
+In every SPI transaction a panel returns 3 bytes that confirm the previous message it received. The controller compares them, for every panel on every frame, with what it expects for the block it sent one transaction earlier. The check only counts and logs: a bad reply never stops or changes a frame. It is on at boot. Gate `0xD4`/`0xD5` on `0xC2` feature bit 3 (`panel_reply_check`). Nothing is cleared by a read.
+
+**Command:** `[0x01, 0xD4]` (arena summary) or `[0x02, 0xD4, panel]` (one panel, 1-based).
+
+Each checked reply falls in one class: 0 match; 1 empty (`81 00 00`: the panel rejected the previous block, restarted, or was not ready); 2 none (nothing drove the return line: no panel, no power, a return-path fault); 3 mismatch (anything else); 5, 6, 7 the same three classes for a PSRAM index block.
+
+**Response, summary:** 69 + 2 × `panels_max` bytes, little-endian; the counters are 32-bit and wrap, so pollers take differences.
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | uint8 | `ver` | 1 |
+| 1 | uint8 | `flags` | bit 0 the check is on |
+| 2 | uint8 | `panels` | panels the controller addresses (active rows × cols) |
+| 3 | uint8 | `panels_max` | panels of this build |
+| 4 | uint32 | `checked` | replies judged = the sum of the eight counters that follow |
+| 8 | uint32 | `match` | |
+| 12 | uint32 | `empty` | |
+| 16 | uint32 | `none` | |
+| 20 | uint32 | `mismatch` | |
+| 24 | uint32 | `psram_empty` | |
+| 28 | uint32 | `psram_none` | |
+| 32 | uint32 | `psram_mismatch` | |
+| 36 | uint32 | `absent` | "none" from a panel the inventory found absent (not an error) |
+| 40 | uint32 | `unchecked` | replies not judged |
+| 44 | uint32 × 3 | `shift` | matches by bit shift 0, 1, 2 of the received bytes |
+| 56 | uint8 | `last_bad_panel` | 0-based panel of the last bad reply; `0xFF` = none |
+| 57 | uint8 | `last_bad_class` | 1, 2 or 3; `0xFF` = none |
+| 58 | uint8 × 4 | `last_bad_raw` | its first 4 bytes as received |
+| 62 | uint8 × 3 | `last_bad_exp` | the 3 bytes that were expected |
+| 65 | uint32 | `last_bad_ms` | controller `millis()` of that reply |
+| 69 | uint16 × `panels_max` | `bad` | empty + none + mismatch per panel, row-major, saturating at 65535 |
+
+**Response, one panel:** 43 bytes: `ver` uint8, `panel` uint8, `flags` uint8 (bit 0 the controller addresses this panel, bit 1 its expected reply is known, bit 2 the inventory found it absent), `last_class` uint8 (`0xFF` = none), then uint32 `match`, `empty`, `none`, `mismatch`, `psram_empty`, `psram_none`, `psram_mismatch`, `absent`, then `last_raw[4]` and `last_exp[3]`.
+
+---
+
+#### 0xD5 set-panel-reply-check
+
+**Command:** `[0x02, 0xD5, flags]` — bit 0 = check on, bit 1 = clear the counters. Allowed while the display runs.
+
+**Response:** the summary of `0xD4`, with echo `0xD5`.
+
+---
+
+#### 0xD6 get-panel-diag
+
+Asks **one** panel for its diagnostics record (Arena-Firmware pull 81). Gate on `0xC2` feature bit 6 (`panel_diag`). Only for a panel whose firmware has the query: panel firmware without it takes the query as a wrong protocol version and shows the `PE04` glyph. The controller cannot tell which firmware a panel runs, so the host decides which positions to ask.
+
+**Command:** `[0x02, 0xD6, panel]` — panel 1-based.
+
+**Response (success):** `[0x17, 0x00, 0xD6, panel_status, payload[20]]`
+
+**Response (error):** status `10` (`CE_DISPLAY_ACTIVE`) while the display runs; status `1` while the fingerprint sweep is in progress; status `1` with `no valid reply:` and 48 hex digits (the 24 bytes as read) when the panel did not answer with a valid CRC-8, for example an empty position or older panel firmware. The controller reads once and does not retry. After a failed query send `stop-display (0x30)` before the next query or display command.
+
+The payload belongs to the panel firmware and is not interpreted by the controller. Format 1, little-endian:
+
+| Offset | Type | Field | Meaning |
+|---|---|---|---|
+| 0 | uint8 | `format` | 1 |
+| 1 | int16 | `temp_avg` | average temperature, 0.1 °C; −32768 = no sample yet |
+| 3 | int16 | `temp_last` | last temperature sample, 0.1 °C |
+| 5 | uint16 | `samples` | temperature samples taken |
+| 7 | uint32 | `msg_count` | messages received |
+| 11 | uint16 | `queue_drops` | |
+| 13 | uint16 | `errors_shown` | |
+| 15 | uint16 | `frames_skipped` | |
+| 17 | uint8 | `sample_us_max` | longest sample time, microseconds |
+| 18 | uint16 | `scan_faults` | |
 
 ---
 
